@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "threadchat"
+version = "0.1.0"
+description = "ThreadChat: a replicated threaded group chat (Distributed Systems project, Group 30)"
+requires-python = ">=3.11"
+# Only UI library allowed at runtime. Everything distributed is built on the stdlib (see README).
+dependencies = ["prompt_toolkit>=3.0"]
+
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+
+[project.scripts]
+threadchat-server = "threadchat.server.__main__:main"
+threadchat-client = "threadchat.client.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["threadchat*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

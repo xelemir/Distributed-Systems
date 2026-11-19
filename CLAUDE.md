@@ -4,8 +4,8 @@ University of Stuttgart, Distributed Systems (Prof. Marco Aiello).
 
 Course material in this folder:
 - `lectures/01 Introduction.pdf`: project requirements (slides 12–13)
-- `DS_Preliminary_Updated_Project_Form.pdf`: the preliminary/updated project form, with one box per requirement (replaces `DS_One_Page_Proposal.pdf`)
-- `DS_Project_Report_Form.pdf`: the final report form
+- `docs/forms/DS_Preliminary_Updated_Project_Form.pdf`: the preliminary/updated project form, with one box per requirement (replaces `DS_One_Page_Proposal.pdf`)
+- `docs/forms/DS_Project_Report_Form.pdf`: the final report form
 
 ## Idea
 A CLI group chat with threads, in Python.
@@ -184,5 +184,12 @@ The demo must show each slide-12 requirement working live. Layout: one terminal 
 - On macOS, prefer the subnet broadcast address (e.g. `192.168.x.255`) over `255.255.255.255`.
 - University Wi-Fi may block broadcast. Demo on a phone hotspot or our own router, and test on several laptops early.
 - `input()` breaks when messages arrive while the user is typing. Use `prompt_toolkit` with `patch_stdout()`.
-- Protect shared state with locks: vector clock, hold-back queue, view.
+- Shared state (vector clock, hold-back queue, view, chat log) is touched only on the node's event-loop thread, so it needs no locks. Socket and timer threads must only `post` to the loop.
+- With `SO_REUSEPORT`, a unicast datagram to the shared discovery port reaches only one process. So the discovery socket only receives broadcasts; all other UDP uses the node's own port.
+
+## Code (step 1 done, branch `feature/skeleton`)
+- The README has setup, run commands, the binding code rules and where each track (A–D) starts.
+- Protocol components only use the `Env` interface (`threadchat/common/env.py`), so they run unchanged on real sockets and in the deterministic simulator (`threadchat/sim/simulator.py`). Test new components in the simulator first.
+- Timing numbers promised in the report live in `threadchat/common/config.py`; all message types in `threadchat/common/messages.py`.
+- Course rule: no library may implement a requirement. The runtime uses only the standard library plus `prompt_toolkit` for the UI.
 - Known limitation for the report: network partitions are not handled (both sides could elect a leader).

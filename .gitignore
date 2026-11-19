@@ -1,3 +1,41 @@
-lectures/*.pdf
+# --- Course material --------------------------------------------------------
+# Lecture slides are copyrighted; everyone keeps their own copy in lectures/.
+lectures/
+# Stray PDFs in the repo root (e.g. slides downloaded twice). Forms we fill in
+# live in docs/forms/ and stay tracked.
+/*.pdf
 
+# --- Python -----------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.python-version
+
+# --- Tests and tools --------------------------------------------------------
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# --- Runtime output ---------------------------------------------------------
+*.log
+logs/
+
+# --- Secrets and local settings ---------------------------------------------
+.env
+.env.*
+.claude/settings.local.json
+
+# --- Editors and OS ---------------------------------------------------------
+.vscode/
+.idea/
+*.swp
+*~
 .DS_Store
+Thumbs.db
