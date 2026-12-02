@@ -1,6 +1,7 @@
 """The group view: which servers are in the group, and who leads.
 
-Only the leader changes the view (track A); every change bumps `version`.
+The leader coordinates changes, and its successor repairs the ring if it fails.
+Every change bumps `version`.
 Members are kept sorted by UUID, which gives every server the same ring order
 for the LCR election (track B) without any extra coordination.
 """

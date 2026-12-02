@@ -5,7 +5,7 @@ Every request becomes a ChatEvent whose id is the client's request id
 duplicate on every replica.
 
 Session causality: each request carries the last vector clock the client has
-seen. A request is held until this server has delivered at least that much,
+seen. A request is held until this server can expose at least that much,
 so a client that failed over never sees "older" state than before
 (gossip front-end `prev` timestamp, lecture 13).
 """
@@ -22,11 +22,12 @@ from threadchat.common.env import Env, Origin
 from threadchat.common.ids import new_id
 from threadchat.common.messages import MsgType, Op, make
 from threadchat.common.vclock import leq
+from threadchat.common.view import GroupView
 
-from .replicator import Replicator
+from .replicator import CausalReplicator
 
 MAX_USERNAME = 20
-# Keeps one event, plus envelope and vector clock, inside a single datagram for multicast.
+# User-facing size limit. The replicator checks the size of the actual JSON envelope.
 MAX_TEXT_BYTES = 600
 
 _KIND_OF_OP = {
@@ -52,14 +53,19 @@ class Session:
 
 
 class ClientHandler:
-    def __init__(self, env: Env, chatlog: ChatLog, replicator: Replicator) -> None:
+    def __init__(self, env: Env, chatlog: ChatLog, replicator: CausalReplicator, *,
+                 get_view: Callable[[], GroupView],
+                 serves_clients: Callable[[], bool] = lambda: True) -> None:
         self.env = env
         self.chatlog = chatlog
         self.replicator = replicator
+        self._get_view = get_view
+        self._serves_clients = serves_clients
         self.me = env.self_addr.uuid
         self.log = env.log.child("clients")
         self.sessions: dict[Any, Session] = {}
         self._parked: list[tuple[Any, dict, Callable]] = []
+        self._waiting_writes: dict[str, dict[Any, bool]] = {}
 
         env.on(MsgType.LOGIN, self._on_login)
         env.on(MsgType.REQUEST, self._on_request)
@@ -70,36 +76,41 @@ class ClientHandler:
     # --- called by the node ------------------------------------------------------------
 
     def push(self, event: ChatEvent) -> None:
-        """Send a newly delivered event to every logged-in client of this server."""
-        msg = make(MsgType.EVENT, self.me, event=event.to_dict(), vc=self.replicator.vc)
+        """Send a newly confirmed event to every logged-in client of this server."""
+        msg = make(MsgType.EVENT, self.me, event=event.to_dict(), vc=self.replicator.visible_vc)
         for session in list(self.sessions.values()):
             session.conn.send(msg)
+
+    def confirm_write(self, req_id: str) -> None:
+        """Reply after the write enters the client-visible log (lecture 13, pp. 15–17)."""
+        for conn, duplicate in self._waiting_writes.pop(req_id, {}).items():
+            data = {"id": req_id, "duplicate": True} if duplicate else {"id": req_id}
+            self._reply(conn, req_id, data=data)
 
     def retry_parked(self) -> None:
         """Run held requests whose vector clock this server has now caught up with."""
         if not self._parked:
             return
-        vc = self.replicator.vc
+        vc = self.replicator.visible_vc
         ready = [p for p in self._parked if leq(p[1].get("vc") or {}, vc)]
         self._parked = [p for p in self._parked if p not in ready]
         for conn, msg, handler in ready:
             if not conn.closed:
                 handler(conn, msg)
 
-    def drop_server_users(self, server_uuid: str) -> list[str]:
-        """Called when a server leaves the view (track B): its users go offline."""
-        return self.chatlog.remove_server(server_uuid)
-
     # --- message handlers -----------------------------------------------------------------
 
     def _when_caught_up(self, conn: Any, msg: dict, handler: Callable) -> None:
-        if leq(msg.get("vc") or {}, self.replicator.vc):
+        if leq(msg.get("vc") or {}, self.replicator.visible_vc):
             handler(conn, msg)
         else:
             self.log.info("holding %s until caught up with the client's clock", msg["type"])
             self._parked.append((conn, msg, handler))
 
     def _on_login(self, msg: dict, origin: Origin) -> None:
+        if not self._serves_clients():
+            self._reply(origin.conn, msg.get("req_id"), error="server is still synchronizing its chat history")
+            return
         self._when_caught_up(origin.conn, msg, self._login)
 
     def _login(self, conn: Any, msg: dict) -> None:
@@ -142,10 +153,18 @@ class ClientHandler:
                 return
             if op == Op.WHO:
                 channel = args.get("channel")
-                self._reply(conn, req_id, data={"users": self.chatlog.who(channel)})
+                # Lecture 13, pp. 6–8: the installed view excludes failed replicas.
+                peers = self._get_view().others(self.me)
+                users = self.chatlog.who(channel, servers=(peer.uuid for peer in peers),
+                                         local_users=(local.username for local in self.sessions.values()))
+                self._reply(conn, req_id, data={"users": users})
                 return
             if req_id in self.chatlog:  # resent after a failover: already done
                 self._reply(conn, req_id, data={"id": req_id, "duplicate": True})
+                return
+            if self.replicator.has_delivered(req_id):
+                # This replica already delivered the request and is waiting for confirmation.
+                self._waiting_writes.setdefault(req_id, {}).setdefault(conn, True)
                 return
             event = self._event_for(op, args, session, req_id)
         except (ValueError, RequestError) as exc:
@@ -155,8 +174,8 @@ class ClientHandler:
         if problem:
             self._reply(conn, req_id, error=problem)
             return
+        self._waiting_writes[req_id] = {conn: False}
         self._submit(event)
-        self._reply(conn, req_id, data={"id": event.id})
 
     def _on_ping(self, msg: dict, origin: Origin) -> None:
         session = self.sessions.get(origin.conn)
@@ -166,6 +185,10 @@ class ClientHandler:
 
     def _on_closed(self, conn: Any) -> None:
         self._parked = [p for p in self._parked if p[0] is not conn]
+        for req_id, waiters in list(self._waiting_writes.items()):
+            waiters.pop(conn, None)
+            if not waiters:
+                del self._waiting_writes[req_id]
         session = self.sessions.pop(conn, None)
         if session is not None:
             self.log.info("%s disconnected", session.username)
@@ -188,7 +211,7 @@ class ClientHandler:
     def _reply(self, conn: Any, req_id: str | None, *, error: str | None = None,
                data: dict | None = None) -> None:
         conn.send(make(MsgType.RESPONSE, self.me, req_id=req_id, ok=error is None,
-                       error=error, data=data, vc=self.replicator.vc))
+                       error=error, data=data, vc=self.replicator.visible_vc))
 
     @staticmethod
     def _channel(args: dict) -> str:

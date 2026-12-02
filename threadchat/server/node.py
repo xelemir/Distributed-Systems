@@ -1,10 +1,7 @@
 """A ThreadChat server: wires the environment and the protocol components together.
 
-Step 1 has the client handler and a LocalReplicator. The tracks add their
-components here:
-  A  discovery + group view + state transfer   (uses self.view, HELLO/WELCOME/VIEW/DISCOVER)
-  B  election + failure detector               (ELECTION/ELECTED, HEARTBEAT)
-  C  CausalReplicator replaces LocalReplicator (MCAST/NACK)
+Membership handles discovery, joins, failure detection and LCR on the group view.
+The causal replicator publishes confirmed events to the chat log and local clients.
 """
 
 from __future__ import annotations
@@ -12,6 +9,7 @@ from __future__ import annotations
 import os
 
 from threadchat.common.chat import ChatEvent, ChatLog
+from threadchat.common.config import DISCOVERY_PORT
 from threadchat.common.env import Origin, RealEnv
 from threadchat.common.faults import FaultInjector
 from threadchat.common.ids import short
@@ -19,22 +17,35 @@ from threadchat.common.view import GroupView
 
 from .client_handler import ClientHandler
 from .console import Console
-from .replicator import LocalReplicator
+from .membership import Membership
+from .replicator import CausalReplicator
 
 
 class ServerNode:
     def __init__(self, name: str, *, ip: str | None = None, bcast: str | None = None,
                  tcp_port: int = 0, faults: FaultInjector | None = None,
-                 enable_discovery: bool = True) -> None:
+                 enable_discovery: bool = True, bootstrap: bool = False,
+                 discovery_port: int = DISCOVERY_PORT) -> None:
         self.env = RealEnv(name, ip=ip, bcast=bcast, tcp_port=tcp_port, faults=faults,
-                           enable_discovery=enable_discovery)
+                           enable_discovery=enable_discovery, discovery_port=discovery_port)
         self.me = self.env.self_addr
         self.log = self.env.log
-        self.view = GroupView.initial(self.me)  # maintained by track A
+        self.bootstrap = bootstrap
+        self.membership = Membership(self.env, enable_discovery=enable_discovery,
+                                     delivered_clock=lambda: self.replicator.vc,
+                                     copied_clock=lambda: self.replicator.copied_vc,
+                                     visible_clock=lambda: self.replicator.visible_vc,
+                                     on_view_change=lambda view: self.replicator.view_changed(view),
+                                     export_snapshot=lambda: self.replicator.export_snapshot(),
+                                     install_snapshot=lambda vc, records: self.replicator.install_snapshot(vc, records))
+        self.discovery = self.membership.discovery
+        self.election = self.membership.election
         self.chatlog = ChatLog()
-        self.replicator = LocalReplicator(self.me.uuid)
-        self.clients = ClientHandler(self.env, self.chatlog, self.replicator)
-        self.replicator.on_deliver(self._on_deliver)
+        self.replicator = CausalReplicator(self.env, lambda: self.view)
+        self.clients = ClientHandler(self.env, self.chatlog, self.replicator,
+                                     get_view=lambda: self.view,
+                                     serves_clients=lambda: self.membership.serves_clients)
+        self.replicator.on_visible(self._on_visible)
         self.env.loop.on_unhandled(self._on_unhandled)
         self.console = Console(self.env.post)
         self._register_console_commands()
@@ -49,6 +60,7 @@ class ServerNode:
                       self.me.ip, self.me.tcp_port, self.me.udp_port, bcast_ip, bcast_port,
                       "" if self.env.discovery else " (discovery socket off)")
         self.log.info("faults: %s", self.env.faults.describe())
+        self.env.post(self.membership.start, self.bootstrap)
 
     def run(self) -> None:
         """Run in the foreground with the stdin console until Ctrl-C or 'quit'."""
@@ -71,10 +83,20 @@ class ServerNode:
 
     # --- event plumbing (loop thread) -----------------------------------------------------------
 
-    def _on_deliver(self, event: ChatEvent) -> None:
+    @property
+    def view(self) -> GroupView:
+        return self.membership.view
+
+    def install_view(self, view: GroupView) -> None:
+        """Install the view supplied by membership before calling election.start()."""
+        self.membership.install_view(view)
+
+    def _on_visible(self, event: ChatEvent) -> None:
         if self.chatlog.apply(event):
             self.clients.push(event)
+        self.clients.confirm_write(event.id)
         self.clients.retry_parked()
+        self.membership.check_join_ready()
 
     def _on_unhandled(self, msg: dict, origin: Origin) -> None:
         if msg.get("src") == self.me.uuid:
@@ -86,7 +108,7 @@ class ServerNode:
 
     def _register_console_commands(self) -> None:
         c = self.console
-        c.register("status", self._cmd_status, "node identity, view, clients, faults")
+        c.register("status", self._cmd_status, "node identity, view, suspects, clients, hold-back, faults")
         c.register("drop", self._cmd_drop, "drop <0..1>: drop that share of outgoing datagrams")
         c.register("delay", self._cmd_delay, "delay <name|uuid> <ms>: delay datagrams to one peer (0 = off)")
         c.register("nofaults", self._cmd_nofaults, "clear all injected faults")
@@ -97,10 +119,18 @@ class ServerNode:
     def _cmd_status(self, args: list[str]) -> str:
         users = ", ".join(s.username for s in self.clients.sessions.values()) or "none"
         members = ", ".join(m.label for m in self.view.members)
+        peers = ", ".join(p.label for p in self.discovery.peers) if self.discovery else ""
+        suspected = self.membership.detector.suspects
+        suspects = ", ".join(m.label for m in self.view.members if m.uuid in suspected)
         return (f"{self.me.label}  ip {self.me.ip} tcp {self.me.tcp_port} udp {self.me.udp_port}\n"
+                f"discovered: {peers or 'none'}\n"
                 f"view v{self.view.version}: [{members}] leader {short(self.view.leader)}\n"
+                f"suspects: {suspects or 'none'}\n"
+                f"election round: {self.election.round}\n"
                 f"clients: {users}\n"
                 f"vc: {{{', '.join(f'{short(k)}: {v}' for k, v in self.replicator.vc.items())}}}\n"
+                f"hold-back: {self.replicator.pending_count}\n"
+                f"waiting for replica confirmation: {self.replicator.unconfirmed_count}\n"
                 f"faults: {self.env.faults.describe()}")
 
     def _cmd_drop(self, args: list[str]) -> str:

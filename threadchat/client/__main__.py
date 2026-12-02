@@ -1,8 +1,4 @@
-"""Start a ThreadChat client:  python -m threadchat.client --username alice --connect 127.0.0.1:6001
-
-Step 1: the server address is given with --connect. Track A replaces this with
-a DISCOVER broadcast, so clients start without any address.
-"""
+"""Start a ThreadChat client:  python -m threadchat.client --username alice"""
 
 from __future__ import annotations
 
@@ -12,6 +8,7 @@ import sys
 from threadchat.common.log import setup_logging
 
 from .cli import ChatCLI
+from .discovery import discover
 from .session import ClientSession, RequestFailed
 
 
@@ -25,19 +22,30 @@ def parse_addr(text: str) -> tuple[str, int]:
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="threadchat.client", description="ThreadChat client")
     p.add_argument("--username", "-u", required=True)
-    p.add_argument("--connect", type=parse_addr, required=True, metavar="HOST:PORT",
-                   help="server to connect to (step 1; replaced by discovery later)")
+    p.add_argument("--connect", type=parse_addr, metavar="HOST:PORT",
+                   help="connect directly to this server instead of using discovery")
+    p.add_argument("--bcast", help="override the local broadcast address for discovery")
     p.add_argument("--log-level", default="WARNING")
     args = p.parse_args(argv)
     setup_logging(args.log_level)
 
-    session = ClientSession(args.username)
+    session = ClientSession(args.username, discover=lambda: discover(args.bcast))
     cli = ChatCLI(session)
     session.set_callbacks(cli.show_event, cli.show_status)
+    address = args.connect
+    backups = ()
     try:
-        data = session.connect(args.connect)
+        if address is None:
+            reply = discover(args.bcast)
+            address = reply.assigned.tcp_addr
+            backups = tuple(peer.tcp_addr for peer in reply.backups)
+        data = session.connect(address, backups=backups)
     except (OSError, TimeoutError, RequestFailed) as exc:
-        print(f"could not log in at {args.connect[0]}:{args.connect[1]}: {exc}", file=sys.stderr)
+        session.close()
+        if address is None:
+            print(f"could not discover a server: {exc}", file=sys.stderr)
+        else:
+            print(f"could not log in at {address[0]}:{address[1]}: {exc}", file=sys.stderr)
         sys.exit(1)
     server = data.get("server") or {}
     print(f"connected to {server.get('name', '?')} as {args.username}")

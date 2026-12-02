@@ -17,6 +17,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--bcast", help="broadcast address (default: subnet broadcast of --ip)")
     p.add_argument("--tcp-port", type=int, default=0,
                    help="TCP port for clients and servers (default 0 = OS picks)")
+    p.add_argument("--bootstrap", action="store_true",
+                   help="start a new group with this server as its first member (use once per group)")
     p.add_argument("--no-discovery", action="store_true",
                    help="do not open the shared discovery port (tests)")
     p.add_argument("--drop", type=float, default=0.0, help="drop this share of outgoing datagrams")
@@ -33,7 +35,7 @@ def main(argv: list[str] | None = None) -> None:
     faults = FaultInjector(drop=args.drop, delays=dict(parse_delay(d) for d in args.delay_to),
                            seed=args.seed)
     node = ServerNode(args.name, ip=args.ip, bcast=args.bcast, tcp_port=args.tcp_port,
-                      faults=faults, enable_discovery=not args.no_discovery)
+                      faults=faults, enable_discovery=not args.no_discovery, bootstrap=args.bootstrap)
     node.run()
 
 

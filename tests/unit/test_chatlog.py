@@ -48,6 +48,20 @@ def test_reply_to_unknown_message_is_rejected():
     assert log.check(ev("r1", Kind.REPLY, target="missing", text="hi")) is not None
 
 
+def test_concurrent_reply_and_delete_keep_the_same_thread():
+    post = ev("p", Kind.POST, channel="general", text="question")
+    reply = ev("r", Kind.REPLY, author="bob", target="p", text="answer", server="s2")
+    delete = ev("d", Kind.DELETE, target="p")
+
+    for order in ((reply, delete), (delete, reply)):
+        log = ChatLog()
+        for event in (post, *order):
+            assert log.apply(event)
+        assert [(m.id, m.deleted, m.parent) for m in log.thread("general")] == [
+            ("p", True, None), ("r", False, "p"),
+        ]
+
+
 def test_reactions_are_sets():
     log = make_log()
     log.apply(ev("x1", Kind.REACT, author="bob", target="q1", text="👍"))
@@ -67,9 +81,28 @@ def test_presence_and_channels():
     log.apply(ev("o3", Kind.ONLINE, author="alice", server="s2"))
     log.apply(ev("f1", Kind.OFFLINE, author="alice", server="s1"))
     assert "alice" in log.who()
-    # s2 crashes
-    assert sorted(log.remove_server("s2")) == ["alice", "bob"]
+    log.apply(ev("f2", Kind.OFFLINE, author="alice", server="s2"))
+    log.apply(ev("f3", Kind.OFFLINE, author="bob", server="s2"))
     assert log.who() == []
+
+
+def test_presence_from_a_departed_server_does_not_hide_a_reconnected_user():
+    log = ChatLog()
+    log.apply(ev("o1", Kind.ONLINE, server="s1"))
+    log.apply(ev("j1", Kind.JOIN, channel="general", server="s1"))
+    assert log.who("general", servers=("s1", "s2")) == ["alice"]
+    assert log.who("general", servers=("s2",)) == []
+
+    log.apply(ev("o2", Kind.ONLINE, server="s2"))
+    log.apply(ev("o3", Kind.ONLINE, server="s1"))
+    log.apply(ev("o4", Kind.ONLINE, author="bob", server="s1"))
+    assert log.who(servers=("s2",)) == ["alice"]
+    log.apply(ev("f1", Kind.OFFLINE, server="s1"))
+    assert log.who("general", servers=("s2",)) == ["alice"]
+
+    # Replaying the full history on a joining replica gives the same answer.
+    restored = ChatLog.from_list(log.to_list())
+    assert restored.who(servers=("s2",)) == ["alice"]
 
 
 def test_snapshot_roundtrip_and_prefix_resolve():

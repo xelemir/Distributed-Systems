@@ -4,18 +4,16 @@ A ChatEvent is the unit that is multicast between servers and sent to clients.
 Its `id` is the client's request ID, so a request that is resent after a
 failover produces the same event and every replica drops the duplicate.
 
-ChatLog applies events in delivery order and is deterministic: replicas that
-deliver the same events in a causally consistent order end up with the same
-threads. Concurrent events may be delivered in a different order on different
-replicas; that is allowed by the causal consistency model and does not change
-the result here (threads are trees, reactions are sets, and only the author
-may edit or delete, so their own operations are ordered by FIFO).
+ChatLog applies events in delivery order. Concurrent events may appear in a
+different order on different replicas. Replies and reactions already admitted
+by their origin can still be applied to a tombstone from a concurrent delete.
 
 Wall-clock `ts` is shown to users but never used for ordering.
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from enum import StrEnum
 
@@ -100,7 +98,7 @@ class ChatLog:
         self._seen: set[str] = set()
         self.messages: dict[str, Message] = {}
         self._roots: dict[str, list[str]] = {}
-        self.online: dict[str, str] = {}             # username -> server uuid
+        self._online_by_server: dict[str, set[str]] = {}
         self.channels: dict[str, set[str]] = {}      # username -> joined channels
 
     def __contains__(self, event_id: str) -> bool:
@@ -111,8 +109,8 @@ class ChatLog:
 
     # --- validation ------------------------------------------------------------
 
-    def check(self, ev: ChatEvent) -> str | None:
-        """Why `ev` cannot be applied, or None if it is valid."""
+    def check(self, ev: ChatEvent, *, delivered: bool = False) -> str | None:
+        """Validate an event against the request or delivery rules."""
         if ev.kind in (Kind.POST, Kind.JOIN, Kind.LEAVE) and not ev.channel:
             return "no channel given"
         if ev.kind in (Kind.POST, Kind.REPLY, Kind.EDIT) and not (ev.text or "").strip():
@@ -123,7 +121,7 @@ class ChatLog:
             target = self.messages.get(ev.target or "")
             if target is None:
                 return f"unknown message {ev.target}"
-            if target.deleted:
+            if target.deleted and not delivered:
                 return "that message was deleted"
             if ev.kind in (Kind.EDIT, Kind.DELETE) and target.author != ev.author:
                 return "you can only edit or delete your own messages"
@@ -134,13 +132,13 @@ class ChatLog:
     def apply(self, ev: ChatEvent) -> bool:
         """Apply one delivered event. Returns False for duplicates and invalid events.
 
-        Invalid events are rejected the same way on every replica, because the
-        check only depends on events that causally precede `ev`.
+        The origin already checked the request against its local view. A
+        concurrent delete can be delivered before or after an accepted reply.
         """
         if ev.id in self._seen:
             return False
         self._seen.add(ev.id)
-        if self.check(ev) is not None:
+        if self.check(ev, delivered=True) is not None:
             return False
         self.events.append(ev)
 
@@ -158,7 +156,9 @@ class ChatLog:
             self.messages[ev.target].reactions.setdefault(ev.text, set()).add(ev.author)
         elif ev.kind == Kind.EDIT:
             msg = self.messages[ev.target]
-            msg.text, msg.edited = ev.text, True
+            msg.edited = True
+            if not msg.deleted:
+                msg.text = ev.text
         elif ev.kind == Kind.DELETE:
             msg = self.messages[ev.target]
             msg.text, msg.deleted = None, True
@@ -167,20 +167,14 @@ class ChatLog:
         elif ev.kind == Kind.LEAVE:
             self.channels.get(ev.author, set()).discard(ev.channel)
         elif ev.kind == Kind.ONLINE:
-            self.online[ev.author] = ev.server
+            self._online_by_server.setdefault(ev.server, set()).add(ev.author)
         elif ev.kind == Kind.OFFLINE:
-            # Only end the session at the server that sent OFFLINE. After a
-            # failover the user may already be online at another server.
-            if self.online.get(ev.author) == ev.server:
-                del self.online[ev.author]
+            users = self._online_by_server.get(ev.server)
+            if users is not None:
+                users.discard(ev.author)
+                if not users:
+                    del self._online_by_server[ev.server]
         return True
-
-    def remove_server(self, server_uuid: str) -> list[str]:
-        """Mark every user of a crashed server offline. Returns those users."""
-        gone = [u for u, s in self.online.items() if s == server_uuid]
-        for user in gone:
-            del self.online[user]
-        return gone
 
     # --- queries ---------------------------------------------------------------------
 
@@ -201,12 +195,16 @@ class ChatLog:
     def channel_events(self, channel: str) -> list[ChatEvent]:
         return [ev for ev in self.events if ev.channel == channel]
 
-    def who(self, channel: str | None = None) -> list[str]:
-        """Online users, optionally only those who joined `channel`."""
-        users = self.online.keys()
-        if channel is not None:
-            users = [u for u in users if channel in self.channels.get(u, set())]
-        return sorted(users)
+    def who(self, channel: str | None = None, *, servers: Iterable[str] | None = None,
+            local_users: Iterable[str] = ()) -> list[str]:
+        """Combine local sessions and logged sessions for the selected servers."""
+        servers = self._online_by_server if servers is None else servers
+        users = set(local_users)
+        for server in servers:
+            users.update(self._online_by_server.get(server, ()))
+        if channel is None:
+            return sorted(users)
+        return sorted(user for user in users if channel in self.channels.get(user, ()))
 
     def resolve(self, prefix: str) -> list[str]:
         """Message IDs starting with `prefix` (short IDs typed by the user)."""

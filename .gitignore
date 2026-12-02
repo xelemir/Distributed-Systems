@@ -4,6 +4,7 @@ lectures/
 # Stray PDFs in the repo root (e.g. slides downloaded twice). Forms we fill in
 # live in docs/forms/ and stay tracked.
 /*.pdf
+DS1
 
 # --- Python -----------------------------------------------------------------
 __pycache__/

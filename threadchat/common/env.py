@@ -59,6 +59,9 @@ class Env(Protocol):
         """Reliable FIFO message to another server. Never blocks the loop.
         If `dest` cannot be reached, on_fail(dest, msg) runs on the loop."""
 
+    def forget_peer(self, uuid: str) -> None:
+        """Release the outgoing TCP link when a server leaves the view."""
+
     def call_later(self, delay: float, fn: Callable, *args) -> TimerHandle:
         """Run fn(*args) on the loop after `delay` seconds."""
 
@@ -121,9 +124,10 @@ class RealEnv:
         self.loop = EventLoop()
         self.faults = faults or FaultInjector()
         self.ip = ip or local_ip()
-        self.bcast_addr = (resolve_broadcast(bcast, self.ip), discovery_port)
         self.udp = UdpEndpoint(self._on_udp, bind_ip)
         self.discovery = DiscoverySocket(self._on_broadcast, discovery_port) if enable_discovery else None
+        self.bcast_addr = (resolve_broadcast(bcast, self.ip),
+                           self.discovery.port if self.discovery else discovery_port)
         self.tcp = TcpListener(self._on_accept, bind_ip, tcp_port)
         self.self_addr = NodeAddr(new_id(), name, self.ip, self.tcp.port, self.udp.port)
         self.log = NodeLogger(self.self_addr.label)
@@ -166,16 +170,16 @@ class RealEnv:
     def now(self) -> float:
         return self.loop.now()
 
-    # --- extras for the node itself (not part of Env) --------------------------------
-
-    def post(self, fn: Callable, *args) -> None:
-        self.loop.post(fn, *args)
-
     def forget_peer(self, uuid: str) -> None:
         """Drop the outgoing TCP link to a server that left the view."""
         link = self._links.pop(uuid, None)
         if link is not None:
             link.close()
+
+    # --- extras for the node itself (not part of Env) --------------------------------
+
+    def post(self, fn: Callable, *args) -> None:
+        self.loop.post(fn, *args)
 
     def start(self) -> None:
         """Start the socket threads (the loop itself runs via run() or start_loop_thread())."""

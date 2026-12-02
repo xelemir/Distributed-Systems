@@ -83,6 +83,9 @@ class SimEnv:
             return
         self.sim.transmit_tcp(self, target, msg)
 
+    def forget_peer(self, uuid: str) -> None:
+        """The simulator has no open TCP sockets to close."""
+
     def call_later(self, delay: float, fn: Callable, *args) -> TimerHandle:
         return self.sim.schedule(delay, self._run_if_alive, fn, args)
 

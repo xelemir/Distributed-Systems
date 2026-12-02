@@ -109,7 +109,7 @@ Not a requirement of its own, but both forms and the report need it: one clear d
 - A client broadcasts `DISCOVER`; the leader replies with a server to connect to and the server list as backup.
 
 **Group view**
-- The leader is the only one that changes the view, which is a list of servers sorted by UUID with a version number.
+- The leader coordinates view changes. After a leader crash, its successor in the old ring coordinates installation of the repaired view before LCR starts.
 - The view is used for: the election ring, multicast destinations, heartbeat targets, and client assignment.
 
 **Election (LCR)**
@@ -119,9 +119,9 @@ Not a requirement of its own, but both forms and the report need it: one clear d
 - Chat keeps working during an election, because multicast doesn't depend on the leader.
 
 **Failure detection**
-- Every server sends UDP heartbeats to every other server every 1 s; a server counts as failed after 3 misses.
+- Every server sends UDP heartbeats to the other members every 1 s. Three missed intervals trigger a TCP probe and a reply timeout.
 - Clients ping their server over TCP every 2 s.
-- Timeouts can be wrong (FLP), so call this an unreliable failure detector in the report.
+- Timeouts can raise false suspicions (lecture 11, PDF p. 1). The TCP probe and the temporary repair coordinator are ThreadChat extensions.
 
 **Recovery**
 | Failure | What happens |
@@ -132,11 +132,11 @@ Not a requirement of its own, but both forms and the report need it: one clear d
 | Client's server crash | The client reconnects to another server and resends un-acked requests with the same request ID (deduplicated) |
 
 **Causal multicast, built in three layers (lecture 10)**
-1. **Basic multicast:** UDP datagrams sent to every server in the view.
+1. **Basic multicast:** UDP unicast to each server in the view is ThreadChat's transport for the lecture's fan-out. Oversized JSON envelopes use TCP.
 2. **Reliable multicast:**
    - Per-sender sequence number (the sender's vector-clock entry).
    - NACK for gaps.
-   - Any server can retransmit, because every server keeps the full log.
+   - Any replica with a copy can retransmit the original event and vector timestamp, including for a departed origin.
    - Heartbeats carry each server's delivered vector clock (piggybacked acks), so gaps are noticed even when a sender goes quiet.
 3. **Causal ordering (Birman):**
    - Vector clock as a dict keyed by server UUID.
